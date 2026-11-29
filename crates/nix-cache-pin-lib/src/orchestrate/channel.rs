@@ -9,6 +9,7 @@
 //! revisions Hydra never built.
 
 use super::report::format_rev_summary;
+use crate::budget::{self, BudgetAllowance, BudgetedBuild, PriceBasis};
 use crate::config::PinConfig;
 use crate::error::{Error, Result};
 use crate::ext::ExternalCommands;
@@ -19,6 +20,7 @@ use crate::output::{style, Output};
 use reqwest::Client;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Public bucket holding every NixOS/nixpkgs channel release.
 const RELEASES_URL: &str = "https://nix-releases.s3.amazonaws.com";
@@ -136,10 +138,13 @@ struct ListingPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum JobState {
     Success {
+        build: i64,
         out_path: Option<String>,
         /// Every output path of the build, so a consumer path for a
         /// non-default output is not mistaken for a divergent build.
         outputs: Vec<String>,
+        /// Hydra's recorded wall-clock time, when it actually built it.
+        wall_time: Option<Duration>,
     },
     Failed {
         build: i64,
@@ -211,17 +216,9 @@ impl JobHistory {
     ) -> Result<JobState> {
         for index in 0..self.builds.len() {
             if self.details[index].is_none() {
-                let build_id = self.builds[index];
-                let url = format!("{}/build/{build_id}", hydra_url.trim_end_matches('/'));
-                let body = cache.text(client, &url).await?;
-                let detail: HydraBuildDetail = serde_json::from_str(&body).map_err(|error| {
-                    Error::Config(format!("invalid Hydra build {build_id}: {error}"))
-                })?;
+                let detail = fetch_build(client, hydra_url, cache, self.builds[index]).await?;
                 if detail.finished != Some(1) {
-                    // An unfinished build can gain evaluations or change status
-                    // between releases, so never keep its response. Only an
-                    // explicit `finished = 0` proves it unfinished.
-                    cache.forget(&url);
+                    // Only an explicit `finished = 0` proves it unfinished.
                     if detail.jobsetevals.contains(&eval_id) {
                         return Ok(if detail.finished == Some(0) {
                             JobState::Unfinished
@@ -239,6 +236,8 @@ impl JobHistory {
             if detail.jobsetevals.contains(&eval_id) {
                 if detail.buildstatus == 0 {
                     return Ok(JobState::Success {
+                        build: detail.id,
+                        wall_time: detail.wall_time(),
                         out_path: detail.out_path().map(str::to_string),
                         outputs: detail
                             .buildoutputs
@@ -254,6 +253,52 @@ impl JobHistory {
         // The eval is outside the bounded history: no evidence, not a failure.
         Ok(JobState::Unknown)
     }
+
+    /// The newest successful build in the bounded history with a recorded
+    /// build time: what a local build of a failed release is priced at.
+    async fn last_success(
+        &mut self,
+        client: PacedClient<'_>,
+        hydra_url: &str,
+        cache: &ResponseCache,
+    ) -> Result<Option<(i64, Duration)>> {
+        for index in 0..self.builds.len() {
+            if self.details[index].is_none() {
+                let detail = fetch_build(client, hydra_url, cache, self.builds[index]).await?;
+                if detail.finished != Some(1) {
+                    continue;
+                }
+                self.details[index] = Some(detail);
+            }
+            let detail = self.details[index]
+                .as_ref()
+                .expect("finished detail was just fetched or already present");
+            if detail.buildstatus == 0 {
+                if let Some(wall_time) = detail.wall_time() {
+                    return Ok(Some((detail.id, wall_time)));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// One Hydra build record. An unfinished build can gain evaluations or change
+/// status between releases, so its response is never kept.
+async fn fetch_build(
+    client: PacedClient<'_>,
+    hydra_url: &str,
+    cache: &ResponseCache,
+    build_id: i64,
+) -> Result<HydraBuildDetail> {
+    let url = format!("{}/build/{build_id}", hydra_url.trim_end_matches('/'));
+    let body = cache.text(client, &url).await?;
+    let detail: HydraBuildDetail = serde_json::from_str(&body)
+        .map_err(|error| Error::Config(format!("invalid Hydra build {build_id}: {error}")))?;
+    if detail.finished != Some(1) {
+        cache.forget(&url);
+    }
+    Ok(detail)
 }
 
 /// Run-scoped response cache. Finished Hydra builds and release `src-url`
@@ -711,6 +756,10 @@ async fn search_releases<E: ExternalCommands + 'static>(
     // that explicitly failed at every candidate is conclusive on its own, so
     // the pass stops there instead of spending a request per remaining job.
     let mut evidence: Vec<Vec<(String, JobState)>> = vec![Vec::new(); window.len()];
+    let mut histories: HashMap<String, JobHistory> = HashMap::new();
+    // Packages that failed at every release but kept the search alive only
+    // because their last success could be priced.
+    let mut priced_failures: Vec<(String, BTreeSet<i64>)> = Vec::new();
     for package in &cfg.packages {
         let job = channel_job(cfg, &spec, package);
         let mut history = match JobHistory::load(client, cfg, &spec, job.clone()).await {
@@ -777,8 +826,19 @@ async fn search_releases<E: ExternalCommands + 'static>(
             evidence[index].push((package.clone(), state));
         }
         if failed_everywhere {
-            return Ok(fail_everywhere(cfg, out, package, &failures, &window));
+            // With a budget, a job that failed everywhere is still priceable
+            // when Hydra once built it successfully with a recorded time.
+            let priceable = cfg.build_time_budget.is_some()
+                && matches!(
+                    history.last_success(client, &cfg.hydra_url, cache).await,
+                    Ok(Some(_))
+                );
+            if !priceable {
+                return Ok(fail_everywhere(cfg, out, package, &failures, &window));
+            }
+            priced_failures.push((package.clone(), failures));
         }
+        histories.insert(package.clone(), history);
     }
 
     let mut checked = Vec::with_capacity(window.len());
@@ -798,17 +858,22 @@ async fn search_releases<E: ExternalCommands + 'static>(
         let partial = states
             .iter()
             .any(|(_, state)| matches!(state, JobState::Unknown));
+        // A budget prices failed builds, so they no longer rule a release out.
+        let budgeted = cfg.build_time_budget.is_some();
         let confirmable = states.iter().any(|(_, state)| state.is_success())
-            && states
-                .iter()
-                .all(|(_, state)| matches!(state, JobState::Success { .. } | JobState::Unknown))
+            && states.iter().all(|(_, state)| {
+                matches!(state, JobState::Success { .. } | JobState::Unknown)
+                    || (budgeted && matches!(state, JobState::Failed { .. }))
+            })
             && (!partial || partial_budget > 0);
         let confirmed = match eval_id {
             Some(eval_id) if confirmable => {
                 partial_budget -= usize::from(partial);
                 let mut misses = BTreeSet::new();
                 let confirmed = confirm(
-                    client.client,
+                    client,
+                    cache,
+                    &mut histories,
                     cfg,
                     out,
                     ext,
@@ -837,6 +902,25 @@ async fn search_releases<E: ExternalCommands + 'static>(
                 states: states.clone(),
             }),
         }
+    }
+
+    // Without a release inside the budget, a package Hydra failed at every
+    // release is as conclusive as it is without a budget: the strict commit
+    // walk cannot find it cached either.
+    if let Some((package, failures)) = priced_failures.first() {
+        let urls = failures
+            .iter()
+            .map(|build| format!("{}/build/{build}", cfg.hydra_url.trim_end_matches('/')))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.milestone(format!(
+            "{}",
+            style(format!(
+                "  No newer cached revision: {package} failed at every channel release checked ({urls}) and its last successful Hydra build does not fit the build time budget."
+            ))
+            .red()
+        ));
+        return Ok(ChannelOutcome::Exhausted);
     }
 
     // The commit walk is skipped only when every eligible release was
@@ -1043,7 +1127,9 @@ fn no_candidate(
 /// is added to `divergent_misses`: only the consumer builds that path.
 #[allow(clippy::too_many_arguments)]
 async fn confirm<E: ExternalCommands + 'static>(
-    client: &Client,
+    paced: PacedClient<'_>,
+    cache: &ResponseCache,
+    histories: &mut HashMap<String, JobHistory>,
     cfg: &PinConfig,
     out: &mut Output,
     ext: &Arc<E>,
@@ -1053,6 +1139,7 @@ async fn confirm<E: ExternalCommands + 'static>(
     states: &[(String, JobState)],
     divergent_misses: &mut BTreeSet<String>,
 ) -> Result<Option<String>> {
+    let client = paced.client;
     let short = &rev[..12.min(rev.len())];
     out.set_action(format!(
         "{}",
@@ -1116,18 +1203,150 @@ async fn confirm<E: ExternalCommands + 'static>(
             "{}",
             style(format!("  {} is fully cached", release.name())).green()
         ));
-        Ok(Some(rev.to_string()))
-    } else {
-        out.milestone(format!(
-            "{}",
-            style(format!(
-                "  {} is not fully cached; trying an older channel release",
-                release.name()
-            ))
-            .yellow()
-        ));
-        Ok(None)
+        out.set_budget_allowance(None);
+        return Ok(Some(rev.to_string()));
     }
+    if let Some(limit) = cfg.build_time_budget {
+        match price_misses(paced, cache, histories, cfg, states, &check).await {
+            Ok(builds) => {
+                let allowance = BudgetAllowance {
+                    rev: rev.to_string(),
+                    budget: limit,
+                    builds,
+                };
+                for build in &allowance.builds {
+                    let basis = match build.basis {
+                        PriceBasis::EvalBuild => "this release's Hydra build",
+                        PriceBasis::LastSuccess => "last successful Hydra build",
+                    };
+                    out.milestone(format!(
+                        "  {}: uncached; {basis} {}/build/{} took {}",
+                        build.package,
+                        cfg.hydra_url.trim_end_matches('/'),
+                        build.hydra_build,
+                        budget::format_duration(build.wall_time)
+                    ));
+                }
+                let total = budget::format_duration(allowance.total());
+                if allowance.within_budget() {
+                    out.milestone(format!(
+                        "{}",
+                        style(format!(
+                            "  {} is within the build time budget: {total} of {limit} for {} uncached package(s)",
+                            release.name(),
+                            allowance.builds.len()
+                        ))
+                        .green()
+                    ));
+                    out.set_budget_allowance(Some(allowance));
+                    return Ok(Some(rev.to_string()));
+                }
+                out.milestone(format!(
+                    "{}",
+                    style(format!(
+                        "  {}: {total} of uncached builds is over the build time budget {limit}; trying an older channel release",
+                        release.name()
+                    ))
+                    .yellow()
+                ));
+                return Ok(None);
+            }
+            Err(reason) => {
+                out.milestone(format!(
+                    "{}",
+                    style(format!(
+                        "  {}: cannot use the build time budget ({reason}); trying an older channel release",
+                        release.name()
+                    ))
+                    .yellow()
+                ));
+                return Ok(None);
+            }
+        }
+    }
+    out.milestone(format!(
+        "{}",
+        style(format!(
+            "  {} is not fully cached; trying an older channel release",
+            release.name()
+        ))
+        .yellow()
+    ));
+    Ok(None)
+}
+
+/// Price every unaccepted required result of `check` from Hydra: the release
+/// eval's own successful build, or for a failed build the job's most recent
+/// successful one. Anything else cannot be priced, so the release is refused.
+async fn price_misses(
+    paced: PacedClient<'_>,
+    cache: &ResponseCache,
+    histories: &mut HashMap<String, JobHistory>,
+    cfg: &PinConfig,
+    states: &[(String, JobState)],
+    check: &narinfo::VerifyResult,
+) -> std::result::Result<Vec<BudgetedBuild>, String> {
+    let mut builds = Vec::new();
+    for result in check.results.iter().filter(|result| !result.accepted()) {
+        let package = &result.package;
+        if !budget::is_plain_miss(result) {
+            let failure = result
+                .failure()
+                .map(|failure| format!(": {failure}"))
+                .unwrap_or_default();
+            return Err(format!(
+                "{package} is {}{failure}",
+                result.availability.as_str()
+            ));
+        }
+        let store_path = result
+            .store_path
+            .clone()
+            .expect("a plain miss has a store path");
+        let state = states
+            .iter()
+            .find(|(name, _)| name == package)
+            .map(|(_, state)| state);
+        let (hydra_build, wall_time, basis) = match state {
+            Some(JobState::Success {
+                build,
+                wall_time: Some(wall_time),
+                ..
+            }) => (*build, *wall_time, PriceBasis::EvalBuild),
+            Some(JobState::Success { build, .. }) => {
+                return Err(format!(
+                    "{package}: Hydra build {build} has no recorded build time"
+                ));
+            }
+            Some(JobState::Failed { build }) => {
+                let Some(history) = histories.get_mut(package) else {
+                    return Err(format!("{package}: no Hydra build history"));
+                };
+                match history.last_success(paced, &cfg.hydra_url, cache).await {
+                    Ok(Some((id, wall_time))) => (id, wall_time, PriceBasis::LastSuccess),
+                    Ok(None) => {
+                        return Err(format!(
+                            "{package}: Hydra build {build} failed and no recent successful build has a recorded build time"
+                        ));
+                    }
+                    Err(error) => return Err(format!("{package}: {error}")),
+                }
+            }
+            Some(JobState::Unfinished | JobState::Unknown) | None => {
+                return Err(format!(
+                    "{package}: no finished Hydra build at this release"
+                ));
+            }
+        };
+        builds.push(BudgetedBuild {
+            package: package.clone(),
+            store_path,
+            hydra_build,
+            wall_time,
+            basis,
+        });
+    }
+    Ok(builds)
 }
 
 #[cfg(test)]

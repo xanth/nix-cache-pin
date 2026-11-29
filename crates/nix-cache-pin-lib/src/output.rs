@@ -25,6 +25,7 @@ pub struct Output {
     probes: Vec<ProbeEvidence>,
     branch_tip: Option<String>,
     branch_members: std::collections::HashSet<String>,
+    budget_allowance: Option<crate::budget::BudgetAllowance>,
 }
 
 /// Exact evaluator configuration and typed results retained for every unique probe.
@@ -50,6 +51,7 @@ impl Output {
             probes: Vec::new(),
             branch_tip: None,
             branch_members: Default::default(),
+            budget_allowance: None,
         }
     }
 
@@ -61,6 +63,7 @@ impl Output {
             probes: Vec::new(),
             branch_tip: None,
             branch_members: Default::default(),
+            budget_allowance: None,
         }
     }
 
@@ -75,6 +78,7 @@ impl Output {
             probes: Vec::new(),
             branch_tip: None,
             branch_members: Default::default(),
+            budget_allowance: None,
         }
     }
 
@@ -90,6 +94,7 @@ impl Output {
             probes: Vec::new(),
             branch_tip: None,
             branch_members: Default::default(),
+            budget_allowance: None,
         }
     }
 
@@ -174,6 +179,18 @@ impl Output {
     }
     pub(crate) fn branch_tip(&self) -> Option<&str> {
         self.branch_tip.as_deref()
+    }
+
+    /// The uncached packages the last successful search priced, if any.
+    pub fn budget_allowance(&self) -> Option<&crate::budget::BudgetAllowance> {
+        self.budget_allowance.as_ref()
+    }
+
+    pub(crate) fn set_budget_allowance(
+        &mut self,
+        allowance: Option<crate::budget::BudgetAllowance>,
+    ) {
+        self.budget_allowance = allowance;
     }
 
     pub(crate) fn prior_probe(

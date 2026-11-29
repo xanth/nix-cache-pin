@@ -127,6 +127,13 @@ fn merge_group(input_name: String, members: Vec<PinConfig>) -> Result<PinGroup> 
             &first.verify_closure,
             &cfg.verify_closure,
         )?;
+        check_equal(
+            &input_name,
+            &names,
+            "buildTimeBudget",
+            &first.build_time_budget,
+            &cfg.build_time_budget,
+        )?;
     }
 
     let mut merged = first.clone();
@@ -264,6 +271,21 @@ mod tests {
             serde_json::to_string(&packages).unwrap()
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn rejects_conflicting_build_time_budgets() {
+        let mut a = cfg("a", "nixpkgs", &["a"]);
+        let mut b = cfg("b", "nixpkgs", &["b"]);
+        a.build_time_budget = Some("0:5:0".parse().unwrap());
+        let error = group_configs(vec![a.clone(), b.clone()]).unwrap_err();
+        assert!(error.to_string().contains("buildTimeBudget"), "{error}");
+        b.build_time_budget = Some("0:05:00.000".parse().unwrap());
+        let groups = group_configs(vec![a, b]).unwrap();
+        assert_eq!(
+            groups[0].merged.build_time_budget,
+            Some("0:5:0".parse().unwrap())
+        );
     }
 
     #[test]

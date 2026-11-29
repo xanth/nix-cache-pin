@@ -1,6 +1,7 @@
 #![deny(unused_must_use)]
 
 pub mod batch;
+pub mod budget;
 pub mod config;
 pub mod error;
 pub mod ext;

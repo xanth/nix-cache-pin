@@ -189,6 +189,7 @@ when validation would otherwise throw. Use it to:
 | `failFast`                | `bool`                                            | `false`                       | Exit on first cache miss                                                                            |
 | `lockOnly`                | `bool`                                            | `false`                       | Update only `flake.lock`, transactionally, leaving the source URL unchanged                         |
 | `verifyClosure`           | `bool`                                            | `false`                       | Require every referenced store path to be available from the configured caches                      |
+| `buildTimeBudget`         | `str?`                                            | `null`                        | Wall-clock budget for a newer, partly uncached release; see [budget](#build-time-budget)            |
 | `versionConstraints`      | `{ attr = { target?, taints?, versionAttr?; }; }` | `{}`                          | Per-package version gates                                                                           |
 
 Updates are fail-before-write and transactional across `flake.nix`,
@@ -229,6 +230,51 @@ Every update applies a promotion gate before changing the pin:
 Move the reported names from `wishPackages` to `packages` and rerun. Required
 and wish lists must be disjoint, and both receive the same attribute-path
 validation.
+
+## Build time budget
+
+By default a revision is accepted only when every required package is cached.
+`buildTimeBudget` lets the channel search pick a newer release anyway, as long
+as building its uncached required packages locally should take no longer than
+the budget, written `H:M:S` or `H:M:S.mmm`:
+
+```nix
+cache-pin.pins.system = {
+  packages = ["pre-commit" "opencode" "ripgrep"];
+  inputName = "nixpkgs";
+  attrPrefix = "";
+  pythonPackages = null;
+  lockOnly = true;
+  buildTimeBudget = "0:5:0"; # at most five minutes of local builds
+};
+```
+
+Each uncached package is priced from the Hydra JSON API at
+`stoptime - starttime`:
+
+- if the release's own Hydra build succeeded but is not in the cache, that
+  build's time;
+- if the release's Hydra build failed, the job's most recent successful build.
+
+The prices are summed, and the newest release whose total fits is selected.
+Anything that cannot be priced rules the release out:
+
+- an unfinished or unknown build at that release;
+- a package with no Hydra job (for example `requiredConsumerTargets`);
+- unknown cache availability, a closure or evaluation error, or a version-gate
+  rejection;
+- a Hydra build that recorded no time, or zero. Hydra records zero when it
+  reused an output built in another jobset, which says nothing about the local
+  cost.
+
+The priced store paths travel with the selected revision. `--plan` reports them
+under the pin's `buildTimeBudget`. The final combined-graph check before writing
+accepts exactly those paths at that revision, and any other miss still blocks the
+update. Hydra's times come from its builders, so treat the budget as an estimate.
+
+The budget applies only to channel-release candidates. The commit-history
+fallback and `--check-current` still require every package to be cached. Pins
+that share an input must use the same budget.
 
 ## Consumer-aware targets
 
