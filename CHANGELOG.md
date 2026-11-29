@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Release archives: the Apple Silicon macOS executables loaded
+  `libiconv.2.dylib` from the build's Nix store and aborted at startup on hosts
+  without it. They now use macOS's `/usr/lib/libiconv.2.dylib`, and the release
+  build fails if an executable loads a non-system library or does not start.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added

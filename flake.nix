@@ -167,6 +167,25 @@
             x86_64-linux = ["x86_64-linux-musl" "aarch64-linux-musl"];
             aarch64-darwin = ["native"];
           };
+          # Rust's std links libiconv on Apple targets. Point the Mach-O archive
+          # at the copy macOS ships (the same Apple libiconv, compat 7.0.0)
+          # instead of this build's store path, which binstall hosts lack. Then
+          # fail unless every load path is a macOS system path and each tool
+          # still starts (arm64 kills binaries whose signature no longer fits).
+          targetArgs = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+            native.postFixup = ''
+              for exe in "$out"/bin/*; do
+                [ -f "$exe" ] || continue # the deps-only build has no bin/
+                install_name_tool -change ${lib.getLib pkgs.libiconv}/lib/libiconv.2.dylib /usr/lib/libiconv.2.dylib "$exe"
+                otool -L "$exe" >/dev/null
+                if otool -l "$exe" | grep -E '^ +(name|path) ' | grep -Ev '^ +(name|path) (/usr/lib/|/System/Library/)'; then
+                  echo "$exe loads a path outside macOS system libraries" >&2
+                  exit 1
+                fi
+                "$exe" --help >/dev/null
+              done
+            '';
+          };
         };
       in {
         formatter = treefmtEval.config.build.wrapper;
