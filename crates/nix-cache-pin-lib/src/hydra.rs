@@ -549,6 +549,11 @@ pub struct HydraBuildDetail {
     pub jobsetevals: Vec<i64>,
     #[serde(default)]
     pub buildoutputs: Option<std::collections::HashMap<String, HydraBuildOutput>>,
+    /// Unix seconds; Hydra records both once a build has run.
+    #[serde(default)]
+    pub starttime: Option<i64>,
+    #[serde(default)]
+    pub stoptime: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -561,6 +566,16 @@ impl HydraBuildDetail {
     #[must_use]
     pub fn out_path(&self) -> Option<&str> {
         self.buildoutputs.as_ref()?.get("out")?.path.as_deref()
+    }
+
+    /// Wall-clock time Hydra spent on this build. `None` unless both times are
+    /// recorded and the build took time: Hydra records zero for a build whose
+    /// output it reused from another jobset, which says nothing about the
+    /// cost of building it locally.
+    #[must_use]
+    pub fn wall_time(&self) -> Option<std::time::Duration> {
+        let seconds = self.stoptime?.checked_sub(self.starttime?)?;
+        (seconds > 0).then(|| std::time::Duration::from_secs(seconds.unsigned_abs()))
     }
 }
 

@@ -142,11 +142,27 @@ pub async fn find_all<E: ExternalCommands + 'static>(
                 Err(error) => Err(error),
             };
 
+            // The search's priced misses belong to the revision it returned
+            // and to nothing else (a fallback or retained pin is strict).
+            let mut cfg = cfg;
+            cfg.budget_allowance = match &result {
+                Ok(Some(rev)) => out
+                    .budget_allowance()
+                    .filter(|allowance| allowance.rev == *rev)
+                    .cloned(),
+                _ => None,
+            };
+
             // Finish spinner with result status
             match &result {
                 Ok(Some(rev)) => {
                     let short = &rev[..12.min(rev.len())];
-                    out.finish_ok(format!("{}: pinned to {short}", cfg.name));
+                    let budgeted = if cfg.budget_allowance.is_some() {
+                        " (uncached builds within the build time budget)"
+                    } else {
+                        ""
+                    };
+                    out.finish_ok(format!("{}: pinned to {short}{budgeted}", cfg.name));
                 }
                 Ok(None) => {
                     out.finish_err(format!("{}: no cached revision found", cfg.name));

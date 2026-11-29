@@ -179,6 +179,14 @@ pub struct PinConfig {
     pub lock_only: bool,
     #[serde(default)]
     pub verify_closure: bool,
+    /// Wall-clock budget (`H:M:S[.mmm]`) for selecting a newer channel release
+    /// whose uncached required packages Hydra built within this much time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_time_budget: Option<crate::budget::BuildTimeBudget>,
+    /// Internal: the uncached packages the search priced for its selected
+    /// revision. The final-graph gate and plans accept exactly these.
+    #[serde(skip)]
+    pub budget_allowance: Option<crate::budget::BudgetAllowance>,
     #[serde(default)]
     pub version_constraints: HashMap<String, VersionConstraint>,
     /// Optional override from JSON; computed from attr_prefix + python_packages if absent.
@@ -451,6 +459,8 @@ mod tests {
             arch: "x86_64-linux".into(),
             lock_only: false,
             verify_closure: false,
+            build_time_budget: None,
+            budget_allowance: None,
             version_constraints: HashMap::new(),
             full_attr_prefix: None,
         };
@@ -486,10 +496,32 @@ mod tests {
             arch: "x86_64-linux".into(),
             lock_only: false,
             verify_closure: false,
+            build_time_budget: None,
+            budget_allowance: None,
             version_constraints: HashMap::new(),
             full_attr_prefix: None,
         };
         assert_eq!(cfg.full_attr_prefix(), "pkgsRocm");
+    }
+
+    #[test]
+    fn parses_and_validates_build_time_budget() {
+        let base = r#""name":"t","packages":[],"inputName":"nixpkgs","attrPrefix":"","pythonPackages":null,"caches":[],"hydraJobset":"j","hydraUrl":"h","hydraJobPattern":"p","hydraRevInput":"nixpkgs","depth":1,"branch":"nixpkgs-unstable","flakeRef":"github:NixOS/nixpkgs","flakeOutput":"legacyPackages","failFast":false,"arch":"aarch64-darwin""#;
+        let unset = PinConfig::from_json(&format!("{{{base}}}")).unwrap();
+        assert_eq!(unset.build_time_budget, None);
+        assert!(!serde_json::to_string(&unset)
+            .unwrap()
+            .contains("buildTimeBudget"));
+        let set =
+            PinConfig::from_json(&format!(r#"{{{base},"buildTimeBudget":"0:0:0.300"}}"#)).unwrap();
+        assert_eq!(
+            set.build_time_budget.map(|budget| budget.duration()),
+            Some(std::time::Duration::from_millis(300))
+        );
+        let error = PinConfig::from_json(&format!(r#"{{{base},"buildTimeBudget":"5 minutes"}}"#))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("H:M:S"), "{error}");
     }
 
     #[test]

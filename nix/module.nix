@@ -280,6 +280,22 @@
           '';
         };
 
+        buildTimeBudget = mkOption {
+          type = types.nullOr (types.strMatching "[0-9]+:[0-5]?[0-9]:[0-5]?[0-9](\\.[0-9]{1,3})?");
+          default = null;
+          example = "0:5:0";
+          description = ''
+            Wall-clock budget, written `H:M:S` or `H:M:S.mmm`, for selecting a
+            newer channel release whose required packages are not all cached.
+            Each uncached package is priced at Hydra's recorded build time:
+            the release's own build when it succeeded, or the job's most recent
+            successful build when the release's build failed. A release is
+            accepted when those times sum to at most the budget; packages with
+            no recorded build time are never budgeted. `null` requires every
+            package to be cached.
+          '';
+        };
+
         versionConstraints = mkOption {
           type = types.attrsOf (types.submodule {
             options = {
@@ -527,6 +543,7 @@ in {
           failFast
           lockOnly
           verifyClosure
+          buildTimeBudget
           versionConstraints
           ;
         arch =
@@ -569,6 +586,7 @@ in {
           failFast
           lockOnly
           verifyClosure
+          buildTimeBudget
           versionConstraints
           ;
         arch = pin.arch; # null if unset — consumer resolves to current system

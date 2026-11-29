@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `buildTimeBudget` (`H:M:S[.mmm]`, e.g. `0:5:0`) lets the channel search
+  select a newer release whose uncached required packages Hydra built within
+  that total wall-clock time. Each package is priced from the release's own
+  Hydra build, or from the job's last successful build when that build failed.
+  Unpriceable packages still block. The final-graph check accepts only the
+  priced store paths, and `--plan` reports them.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added

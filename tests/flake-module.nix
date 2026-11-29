@@ -202,6 +202,42 @@
       touch $out
     '';
 
+  # Test: a malformed build time budget is a module type error
+  test-invalid-build-time-budget = let
+    budgetIs = budget:
+      builtins.tryEval (builtins.deepSeq
+        (evalModule {
+          nixpkgs = pkgs;
+          pins.test = {
+            packages = ["blender"];
+            inputName = "nixpkgs-test";
+            attrPrefix = "pkgsRocm";
+            pythonPackages = null;
+            buildTimeBudget = budget;
+          };
+        })
+        .config
+        .flake
+        .cachePinMeta
+        .pins
+        .test
+        .buildTimeBudget
+        true);
+  in
+    pkgs.runCommand "cache-pin-test-invalid-build-time-budget" {} ''
+      ${
+        if (budgetIs "0:0:0.300").success && (budgetIs "12:05:00").success
+        then ''echo "valid budgets accepted"''
+        else ''echo "FAIL: a valid budget was rejected" && exit 1''
+      }
+      ${
+        if !(budgetIs "5 minutes").success && !(budgetIs "0:60:0").success && !(budgetIs "0:0:0.1234").success
+        then ''echo "malformed budgets rejected"''
+        else ''echo "FAIL: a malformed budget was accepted" && exit 1''
+      }
+      touch $out
+    '';
+
   # Test: multiple pins coexist
   test-multiple-pins = let
     evaluated = evalModule {
@@ -824,6 +860,7 @@
         skipValidation = true;
         hydraMaxConcurrency = 12;
         hydraMinIntervalMs = 0;
+        buildTimeBudget = "0:5:0.250";
       };
     };
     meta = evaluated.config.flake.cachePinMeta;
@@ -891,6 +928,11 @@
         if meta.pins.rocm.verifyClosure == false
         then ''echo "verifyClosure default preserved"''
         else ''echo "FAIL: verifyClosure default wrong" && exit 1''
+      }
+      ${
+        if meta.pins.rocm.buildTimeBudget == null && meta.pins.cuda.buildTimeBudget == "0:5:0.250"
+        then ''echo "buildTimeBudget default and override exposed"''
+        else ''echo "FAIL: buildTimeBudget not exposed" && exit 1''
       }
       ${
         if meta.pins.rocm.arch == null
@@ -1220,6 +1262,7 @@ in {
     test-app-name-prefix
     test-invalid-package
     test-invalid-prefix
+    test-invalid-build-time-budget
     test-multiple-pins
     test-shared-input-pin-app
     test-empty-packages

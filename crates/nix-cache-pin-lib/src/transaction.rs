@@ -122,7 +122,12 @@ pub async fn apply_with_evidence<E: ExternalCommands + 'static>(
                         group.input_name
                     ))
                 })?;
-            final_configs.push((group.merged.clone(), revision));
+            let mut merged = group.merged.clone();
+            merged.budget_allowance = successes
+                .iter()
+                .find(|(cfg, _)| cfg.input_name == group.input_name)
+                .and_then(|(cfg, _)| cfg.budget_allowance.clone());
+            final_configs.push((merged, revision));
         }
         let locked = files.staged_lock.as_deref().unwrap_or(lock_path);
         let snapshot = crate::final_graph::snapshot(locked)?;
@@ -144,7 +149,20 @@ pub async fn apply_with_evidence<E: ExternalCommands + 'static>(
             "Final graph evidence: {}",
             serde_json::to_string(&final_evidence)?
         );
-        if final_evidence.iter().any(|v| !v.all_cached) {
+        for ((cfg, _), check) in final_configs.iter().zip(&final_evidence) {
+            if let Some(allowance) = cfg.budget_allowance.as_ref() {
+                if !check.all_cached && allowance.covers(check) {
+                    eprintln!(
+                        "  Final graph {}: {} uncached build(s) accepted within the build time budget ({} of {})",
+                        check.rev,
+                        allowance.builds.len(),
+                        crate::budget::format_duration(allowance.total()),
+                        allowance.budget
+                    );
+                }
+            }
+        }
+        if !final_graph_accepted(&final_configs, &final_evidence) {
             return Err(Error::FinalGraph {
                 evidence: final_evidence,
                 candidate_lock: std::fs::read_to_string(locked)?,
@@ -250,6 +268,22 @@ fn unique_path(path: &Path, kind: &str) -> Result<PathBuf> {
     Ok(candidate)
 }
 
+/// Every final-graph check is fully cached, or uncached only at the store
+/// paths its pin's search priced within the build time budget.
+fn final_graph_accepted(
+    configs: &[(PinConfig, String)],
+    evidence: &[crate::narinfo::VerifyResult],
+) -> bool {
+    configs.len() == evidence.len()
+        && configs.iter().zip(evidence).all(|((cfg, _), check)| {
+            check.all_cached
+                || cfg
+                    .budget_allowance
+                    .as_ref()
+                    .is_some_and(|allowance| allowance.covers(check))
+        })
+}
+
 fn commit(files: Vec<(PathBuf, PathBuf)>) -> Result<()> {
     let mut backups = Vec::with_capacity(files.len());
     for (_, destination) in &files {
@@ -297,6 +331,92 @@ fn restore(backups: &[(PathBuf, PathBuf)]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn budget_result(
+        package: &str,
+        path: &str,
+        cached: bool,
+    ) -> crate::narinfo::PackageCheckResult {
+        crate::narinfo::PackageCheckResult {
+            package: package.into(),
+            target: None,
+            cached,
+            availability: if cached {
+                crate::narinfo::Availability::Cached
+            } else {
+                crate::narinfo::Availability::Missing
+            },
+            cache: None,
+            store_path: Some(path.into()),
+            error: None,
+            version: None,
+            version_error: None,
+            version_rejected_by: Vec::new(),
+            cache_attempts: Vec::new(),
+        }
+    }
+
+    fn slow_allowance(rev: &str, budget: &str, seconds: u64) -> crate::budget::BudgetAllowance {
+        crate::budget::BudgetAllowance {
+            rev: rev.into(),
+            budget: budget.parse().unwrap(),
+            builds: vec![crate::budget::BudgetedBuild {
+                package: "slow".into(),
+                store_path: "/nix/store/s-slow".into(),
+                hydra_build: 7,
+                wall_time: std::time::Duration::from_secs(seconds),
+                basis: crate::budget::PriceBasis::EvalBuild,
+            }],
+        }
+    }
+
+    #[test]
+    fn the_final_graph_accepts_only_priced_misses_within_budget() {
+        let check = |results| crate::narinfo::VerifyResult {
+            rev: "rev".into(),
+            all_cached: false,
+            results,
+            wish_results: Vec::new(),
+        };
+        let slow_missing = check(vec![
+            budget_result("hello", "/nix/store/h-hello", true),
+            budget_result("slow", "/nix/store/s-slow", false),
+        ]);
+        let strict = crate::config::test_pin("p", "nixpkgs");
+        let mut budgeted = strict.clone();
+        budgeted.budget_allowance = Some(slow_allowance("rev", "0:5:0", 60));
+
+        // Without an allowance the gate is the strict all-cached rule.
+        assert!(!final_graph_accepted(
+            &[(strict.clone(), "rev".into())],
+            std::slice::from_ref(&slow_missing)
+        ));
+        let mut cached = slow_missing.clone();
+        cached.all_cached = true;
+        assert!(final_graph_accepted(&[(strict, "rev".into())], &[cached]));
+
+        assert!(final_graph_accepted(
+            &[(budgeted.clone(), "rev".into())],
+            std::slice::from_ref(&slow_missing)
+        ));
+
+        // A different output path for the priced package, or another miss.
+        let moved = check(vec![budget_result("slow", "/nix/store/t-slow", false)]);
+        assert!(!final_graph_accepted(
+            &[(budgeted.clone(), "rev".into())],
+            &[moved]
+        ));
+        let extra = check(vec![
+            budget_result("slow", "/nix/store/s-slow", false),
+            budget_result("other", "/nix/store/o-other", false),
+        ]);
+        assert!(!final_graph_accepted(
+            &[(budgeted.clone(), "rev".into())],
+            &[extra]
+        ));
+        // Evidence that does not line up with the configs proves nothing.
+        assert!(!final_graph_accepted(&[(budgeted, "rev".into())], &[]));
+    }
 
     #[test]
     fn commit_replaces_a_destination() {

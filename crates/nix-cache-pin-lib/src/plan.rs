@@ -1,3 +1,4 @@
+use crate::budget::BudgetAllowance;
 use crate::config::PinConfig;
 use crate::error::{Error, Result};
 use crate::ext::{ExternalCommands, RevisionOrder};
@@ -177,6 +178,10 @@ pub struct PinPlan {
     pub required_packages: Vec<PackageEvidence>,
     pub wishes: Vec<WishEvidence>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Uncached required packages accepted because their Hydra build times
+    /// fit the pin's `buildTimeBudget`; absent when the candidate is cached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_time_budget: Option<BudgetAllowance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +251,7 @@ async fn build_pin<E: ExternalCommands + 'static>(
     let runner::FindResult {
         config, target_rev, ..
     } = result;
+    let allowance = config.budget_allowance.clone();
     let mut diagnostics = Vec::new();
     let current = match current {
         Ok(revision) => Some(revision),
@@ -266,7 +272,12 @@ async fn build_pin<E: ExternalCommands + 'static>(
                 &config,
                 DiagnosticCode::NoCandidate,
                 None,
-                "no revision found with all required packages cached".to_string(),
+                if config.build_time_budget.is_some() {
+                    "no revision found with all required packages cached or within the build time budget"
+                } else {
+                    "no revision found with all required packages cached"
+                }
+                .to_string(),
             ));
             None
         }
@@ -295,11 +306,14 @@ async fn build_pin<E: ExternalCommands + 'static>(
         let mut evidence_cfg = config.clone();
         evidence_cfg.fail_fast = false;
         let verified = narinfo::verify_required_at_rev(client, &evidence_cfg, revision, ext).await;
+        let budgeted = allowance
+            .as_ref()
+            .filter(|allowance| allowance.rev == revision && allowance.within_budget());
         verified
             .results
             .iter()
             .map(|result| {
-                add_required_diagnostic(&config, result, &mut diagnostics);
+                add_required_diagnostic(&config, result, budgeted, &mut diagnostics);
                 package_evidence(revision, result)
             })
             .collect()
@@ -317,6 +331,8 @@ async fn build_pin<E: ExternalCommands + 'static>(
     )
     .await;
     let revision = revision_policy(current, candidate, relation);
+    let build_time_budget =
+        allowance.filter(|allowance| revision.candidate.as_deref() == Some(allowance.rev.as_str()));
     let state = if diagnostics.iter().any(|item| item.blocking) {
         PlanState::Blocked
     } else {
@@ -332,6 +348,7 @@ async fn build_pin<E: ExternalCommands + 'static>(
         required_packages,
         wishes,
         diagnostics,
+        build_time_budget,
     }
 }
 
@@ -405,8 +422,13 @@ fn add_relation_diagnostic(
 fn add_required_diagnostic(
     cfg: &PinConfig,
     result: &PackageCheckResult,
+    budgeted: Option<&BudgetAllowance>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    // A miss the search priced within the build time budget is built locally.
+    if budgeted.is_some_and(|allowance| allowance.priced(result).is_some()) {
+        return;
+    }
     let item = if compatibility(result) == Compatibility::Incompatible {
         Some(DiagnosticCode::RequiredPackageIncompatible)
     } else {
@@ -658,6 +680,86 @@ fn push_diagnostic(diagnostics: &mut Vec<Diagnostic>, item: Diagnostic) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn budget_result(
+        package: &str,
+        path: &str,
+        cached: bool,
+    ) -> crate::narinfo::PackageCheckResult {
+        crate::narinfo::PackageCheckResult {
+            package: package.into(),
+            target: None,
+            cached,
+            availability: if cached {
+                crate::narinfo::Availability::Cached
+            } else {
+                crate::narinfo::Availability::Missing
+            },
+            cache: None,
+            store_path: Some(path.into()),
+            error: None,
+            version: None,
+            version_error: None,
+            version_rejected_by: Vec::new(),
+            cache_attempts: Vec::new(),
+        }
+    }
+
+    fn slow_allowance(rev: &str, budget: &str, seconds: u64) -> crate::budget::BudgetAllowance {
+        crate::budget::BudgetAllowance {
+            rev: rev.into(),
+            budget: budget.parse().unwrap(),
+            builds: vec![crate::budget::BudgetedBuild {
+                package: "slow".into(),
+                store_path: "/nix/store/s-slow".into(),
+                hydra_build: 7,
+                wall_time: std::time::Duration::from_secs(seconds),
+                basis: crate::budget::PriceBasis::EvalBuild,
+            }],
+        }
+    }
+
+    #[test]
+    fn a_priced_miss_is_not_a_blocking_diagnostic() {
+        let cfg = crate::config::test_pin("p", "nixpkgs");
+        let allowance = slow_allowance("rev", "0:5:0", 60);
+        let slow = budget_result("slow", "/nix/store/s-slow", false);
+        let other = budget_result("other", "/nix/store/o-other", false);
+
+        let mut diagnostics = Vec::new();
+        add_required_diagnostic(&cfg, &slow, Some(&allowance), &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        add_required_diagnostic(&cfg, &other, Some(&allowance), &mut diagnostics);
+        add_required_diagnostic(&cfg, &slow, None, &mut diagnostics);
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(diagnostics
+            .iter()
+            .all(|item| item.blocking && item.code == DiagnosticCode::RequiredPackageMissing));
+    }
+
+    #[test]
+    fn a_budgeted_plan_round_trips_and_omits_the_field_otherwise() {
+        let fixture = include_str!("../tests/fixtures/plan-provenance.json");
+        let mut plan: CachePinPlan = serde_json::from_str(fixture).unwrap();
+        assert!(!serde_json::to_string(&plan)
+            .unwrap()
+            .contains("buildTimeBudget"));
+        plan.pins[0].build_time_budget = Some(slow_allowance("rev", "0:5:0", 60));
+        let encoded = serde_json::to_string(&plan).unwrap();
+        assert!(
+            encoded.contains(r#""buildTimeBudget":{"rev":"rev","budget":"0:05:00.000""#),
+            "{encoded}"
+        );
+        assert!(
+            encoded.contains(r#""wallTime":"0:01:00.000","basis":"evalBuild""#),
+            "{encoded}"
+        );
+        assert_eq!(
+            serde_json::from_str::<CachePinPlan>(&encoded).unwrap(),
+            plan
+        );
+    }
 
     #[test]
     fn contract_fixtures_round_trip() {

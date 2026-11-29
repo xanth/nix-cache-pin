@@ -2978,6 +2978,238 @@ mod tests {
         assert_eq!(out.probes().len(), 2);
     }
 
+    // --- build-time budget ---
+
+    const HELLO_NEW: &str = "/nix/store/66666666666666666666666666666666-hello";
+    const HELLO_OLD: &str = "/nix/store/77777777777777777777777777777777-hello";
+    const SLOW_NEW: &str = "/nix/store/88888888888888888888888888888888-slow";
+    const SLOW_OLD: &str = "/nix/store/99999999999999999999999999999999-slow";
+
+    /// A Hydra build with explicit evaluations and, when given, a recorded
+    /// wall-clock time in seconds.
+    async fn mount_hydra_build_timed(
+        hydra: &MockServer,
+        build: i64,
+        evals: &[i64],
+        status: i64,
+        out_path: Option<&str>,
+        seconds: Option<i64>,
+    ) {
+        let mut body = serde_json::json!({
+            "id": build,
+            "buildstatus": status,
+            "finished": 1,
+            "jobsetevals": evals,
+        });
+        if let Some(out_path) = out_path {
+            body["buildoutputs"] = serde_json::json!({ "out": { "path": out_path } });
+        }
+        if let Some(seconds) = seconds {
+            body["starttime"] = serde_json::json!(1_000);
+            body["stoptime"] = serde_json::json!(1_000 + seconds);
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/build/{build}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(hydra)
+            .await;
+    }
+
+    /// How `slow` fared on Hydra in the budget scenarios.
+    enum Slow {
+        /// Failed at the newer release; the older release's build succeeded in
+        /// `seconds` and is cached.
+        FailedThenSucceeded { seconds: i64 },
+        /// Failed at both releases; an older successful build took `seconds`.
+        FailedEverywhere { seconds: i64 },
+        /// Succeeded at the newer release in `seconds` (`None`: no times), but
+        /// that output is not in the cache.
+        BuiltButUncached { seconds: Option<i64> },
+    }
+
+    /// Two releases, newest first. `hello` is cached at both; `slow` is never
+    /// cached at the newer one. Returns the outcome and the recorded allowance.
+    async fn budget_case(
+        slow: Slow,
+        budget: Option<&str>,
+    ) -> (
+        super::channel::ChannelOutcome,
+        Option<crate::budget::BudgetAllowance>,
+        String,
+    ) {
+        let releases = MockServer::start().await;
+        let hydra = MockServer::start().await;
+        let cache = MockServer::start().await;
+        mount_channel_listing(
+            &releases,
+            "nixos/unstable/nixos-",
+            &[CHANNEL_KEY, CHANNEL_KEY_OLD],
+        )
+        .await;
+        mount_release_eval(&releases, CHANNEL_KEY, CHANNEL_EVAL).await;
+        mount_release_eval(&releases, CHANNEL_KEY_OLD, CHANNEL_EVAL_OLD).await;
+        mount_hydra_jobs(&hydra, "nixpkgs.hello.x86_64-linux", &[45, 46]).await;
+        mount_hydra_build_timed(&hydra, 45, &[CHANNEL_EVAL], 0, Some(HELLO_NEW), Some(5)).await;
+        mount_hydra_build_timed(&hydra, 46, &[CHANNEL_EVAL_OLD], 0, Some(HELLO_OLD), Some(5)).await;
+        let mut cached = vec![HELLO_NEW, HELLO_OLD];
+        match slow {
+            Slow::FailedThenSucceeded { seconds } => {
+                mount_hydra_jobs(&hydra, "nixpkgs.slow.x86_64-linux", &[50, 51]).await;
+                mount_hydra_build_timed(&hydra, 50, &[CHANNEL_EVAL], 1, None, Some(9)).await;
+                mount_hydra_build_timed(
+                    &hydra,
+                    51,
+                    &[CHANNEL_EVAL_OLD],
+                    0,
+                    Some(SLOW_OLD),
+                    Some(seconds),
+                )
+                .await;
+                cached.push(SLOW_OLD);
+            }
+            Slow::FailedEverywhere { seconds } => {
+                mount_hydra_jobs(&hydra, "nixpkgs.slow.x86_64-linux", &[50, 51, 52]).await;
+                mount_hydra_build_timed(&hydra, 50, &[CHANNEL_EVAL], 1, None, Some(9)).await;
+                mount_hydra_build_timed(&hydra, 51, &[CHANNEL_EVAL_OLD], 1, None, Some(9)).await;
+                mount_hydra_build_timed(&hydra, 52, &[98], 0, Some(SLOW_OLD), Some(seconds)).await;
+            }
+            Slow::BuiltButUncached { seconds } => {
+                mount_hydra_jobs(&hydra, "nixpkgs.slow.x86_64-linux", &[50, 51]).await;
+                mount_hydra_build_timed(&hydra, 50, &[CHANNEL_EVAL], 0, Some(SLOW_NEW), seconds)
+                    .await;
+                mount_hydra_build_timed(
+                    &hydra,
+                    51,
+                    &[CHANNEL_EVAL_OLD],
+                    0,
+                    Some(SLOW_OLD),
+                    Some(60),
+                )
+                .await;
+                cached.push(SLOW_OLD);
+            }
+        }
+        for path in cached {
+            crate::test_cache::hit(&cache, path).await;
+        }
+
+        let mut cfg = channel_cfg(&hydra.uri(), &cache.uri(), "nixos-unstable");
+        cfg.packages = vec!["hello".into(), "slow".into()];
+        cfg.build_time_budget = budget.map(|text| text.parse().unwrap());
+        let ext = Arc::new(MockCommands::new());
+        channel_branch(&ext, &[(CHANNEL_SHORT, REV), (CHANNEL_SHORT_OLD, OLD_REV)]);
+        ext.add_eval(REV, "hello", HELLO_NEW);
+        ext.add_eval(REV, "slow", SLOW_NEW);
+        ext.add_eval(OLD_REV, "hello", HELLO_OLD);
+        ext.add_eval(OLD_REV, "slow", SLOW_OLD);
+
+        let mut out = with_tip();
+        let outcome = super::channel::search_in_memory(
+            &Client::new(),
+            &cfg,
+            &mut out,
+            &ext,
+            Some(CURRENT),
+            &releases.uri(),
+        )
+        .await
+        .unwrap();
+        let allowance = out.budget_allowance().cloned();
+        (outcome, allowance, out.lines().join("\n"))
+    }
+
+    fn found(rev: &str) -> super::channel::ChannelOutcome {
+        super::channel::ChannelOutcome::Found(rev.to_string())
+    }
+
+    #[tokio::test]
+    async fn without_a_budget_a_failed_newer_build_keeps_the_older_cached_release() {
+        let (outcome, allowance, log) =
+            budget_case(Slow::FailedThenSucceeded { seconds: 120 }, None).await;
+        assert_eq!(outcome, found(OLD_REV), "{log}");
+        assert_eq!(allowance, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_priced_by_its_last_success_fits_the_budget() {
+        let (outcome, allowance, log) =
+            budget_case(Slow::FailedThenSucceeded { seconds: 120 }, Some("0:5:0")).await;
+        assert_eq!(outcome, found(REV), "{log}");
+        let allowance = allowance.expect("a budgeted release records its allowance");
+        assert_eq!(allowance.rev, REV);
+        assert_eq!(
+            allowance.builds,
+            [crate::budget::BudgetedBuild {
+                package: "slow".into(),
+                store_path: SLOW_NEW.into(),
+                hydra_build: 51,
+                wall_time: std::time::Duration::from_secs(120),
+                basis: crate::budget::PriceBasis::LastSuccess,
+            }]
+        );
+        assert!(log.contains("0:02:00.000"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_build_over_the_budget_keeps_the_older_cached_release() {
+        let (outcome, allowance, log) = budget_case(
+            Slow::FailedThenSucceeded { seconds: 120 },
+            Some("0:1:59.999"),
+        )
+        .await;
+        assert_eq!(outcome, found(OLD_REV), "{log}");
+        assert_eq!(allowance, None);
+        assert!(log.contains("over the build time budget"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_package_failed_at_every_release_can_still_be_budgeted() {
+        let (outcome, allowance, log) =
+            budget_case(Slow::FailedEverywhere { seconds: 60 }, Some("0:5:0")).await;
+        assert_eq!(outcome, found(REV), "{log}");
+        assert_eq!(allowance.unwrap().builds[0].hydra_build, 52);
+
+        let (outcome, _, log) = budget_case(Slow::FailedEverywhere { seconds: 60 }, None).await;
+        assert_eq!(outcome, super::channel::ChannelOutcome::Exhausted, "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_everywhere_package_over_budget_is_still_conclusive() {
+        // The strict commit walk cannot succeed either, so the search must not
+        // fall back to it just because the budget was consulted.
+        let (outcome, allowance, log) =
+            budget_case(Slow::FailedEverywhere { seconds: 60 }, Some("0:0:59")).await;
+        assert_eq!(outcome, super::channel::ChannelOutcome::Exhausted, "{log}");
+        assert_eq!(allowance, None);
+        assert!(
+            log.contains("slow failed at every channel release checked"),
+            "{log}"
+        );
+        assert!(log.contains("does not fit the build time budget"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn an_uncached_build_at_the_release_eval_is_priced_exactly() {
+        let (outcome, allowance, log) =
+            budget_case(Slow::BuiltButUncached { seconds: Some(30) }, Some("0:1:0")).await;
+        assert_eq!(outcome, found(REV), "{log}");
+        let build = &allowance.unwrap().builds[0];
+        assert_eq!(build.hydra_build, 50);
+        assert_eq!(build.basis, crate::budget::PriceBasis::EvalBuild);
+        assert_eq!(build.wall_time, std::time::Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn a_build_without_a_recorded_time_cannot_be_budgeted() {
+        for seconds in [None, Some(0)] {
+            let (outcome, allowance, log) =
+                budget_case(Slow::BuiltButUncached { seconds }, Some("9:0:0")).await;
+            assert_eq!(outcome, found(OLD_REV), "{seconds:?}: {log}");
+            assert_eq!(allowance, None);
+            assert!(log.contains("no recorded build time"), "{log}");
+        }
+    }
+
     async fn mount_release_eval(releases: &MockServer, key: &str, eval: i64) {
         Mock::given(method("GET"))
             .and(path(format!("/{key}/src-url")))
