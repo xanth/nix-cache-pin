@@ -115,6 +115,11 @@ nix-eval-store-path --flake-ref github:NixOS/nixpkgs --rev <rev> --attr blender
 nix-eval-store-path --config pin.json --rev <rev> --json
 ```
 
+Tagged releases also publish cargo-binstall archives for x86_64/aarch64 Linux
+(static musl) and Apple Silicon macOS (`aarch64-apple-darwin`). Unlike the Nix
+apps, they need no Nix store paths; the macOS build fails if an executable would
+load a non-system library. The tools still call `nix`, `git` and `gh`.
+
 ## Presets
 
 Ready-to-use configurations for common use cases:
